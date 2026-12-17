@@ -191,10 +191,18 @@ def send_message(chat_id, text: str, reply_markup=None, preview: bool = False) -
 
 
 def answer_callback(callback_id: str, text: str = "") -> None:
+    """Acknowledge a button press. Never let this block the action itself.
+
+    Telegram rejects a stale query ("query is too old"), which happens when a
+    button is pressed late or twice; the publish or edit must still go ahead.
+    """
     params = {"callback_query_id": callback_id}
     if text:
         params["text"] = text[:200]
-    api_call("answerCallbackQuery", params)
+    try:
+        api_call("answerCallbackQuery", params)
+    except TelegramError as err:
+        log.warning("could not acknowledge the button press: %s", err)
 
 
 def send_reply(chat_id: int, text: str, media=None) -> None:

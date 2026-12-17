@@ -166,6 +166,8 @@ class FakeTelegram:
                     outer.fail_next = False
                     if params.get("photo") == "BAD" or params.get("document") == "BAD":
                         failing = True
+                    if method == "answerCallbackQuery" and params.get("callback_query_id") == "cb-stale":
+                        failing = True
                 if method == "getMe":
                     result = {"id": 9147027494, "is_bot": True, "username": "AffiliateTestBot"}
                 else:
@@ -635,6 +637,21 @@ def test_post_flow(fake, port):
     dry_sent = [c for c in calls if c["method"] == "sendMessage"]
     check("dry run still sends the post somewhere", bool(dry_sent), str([c["method"] for c in calls]))
     cfg.dry_run = False
+
+    fake.reset()
+    post_update(port, text_update(name + "\n" + link, chat_id=owner, message_id=270))
+    markup = fake.snapshot()[0]["params"]["reply_markup"]["inline_keyboard"][0]
+    draft_id4 = markup[0]["callback_data"].split(":", 1)[1]
+    stale = callback_update("pub:" + draft_id4, owner, owner, 270)
+    stale["callback_query"]["id"] = "cb-stale"
+    fake.reset()
+    post_update(port, stale)
+    calls = fake.snapshot()
+    check(
+        "a rejected ack does not block publishing",
+        any(c["params"].get("chat_id") == "@Adipo_Store" for c in calls),
+        str([c["method"] for c in calls]),
+    )
 
     fake.reset()
     post_update(port, text_update(link, chat_id=777, message_id=260))
