@@ -1,0 +1,2 @@
+# No third-party packages. The bot runs on the Python standard library alone.
+# Kept so hosts that insist on a requirements.txt are happy.

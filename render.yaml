@@ -1,0 +1,21 @@
+services:
+  - type: web
+    name: amazon-affiliate-bot
+    runtime: python
+    plan: free
+    buildCommand: "pip install -r requirements.txt"
+    startCommand: "python app.py"
+    healthCheckPath: /
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.10.12
+      - key: BOT_TOKEN
+        sync: false
+      - key: AFFILIATE_TAG
+        sync: false
+      - key: MARKETPLACE
+        value: amazon.eg
+      - key: TELEGRAM_WEBHOOK_SECRET
+        generateValue: true
+      - key: MAX_LINKS
+        value: 5
