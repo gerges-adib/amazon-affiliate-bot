@@ -29,10 +29,12 @@ import threading
 import time
 import urllib.error
 import urllib.request
+import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import affiliate
 import messages as msg
+import posts
 
 log = logging.getLogger("affiliate-bot")
 
@@ -42,6 +44,13 @@ PHOTO_TTL_SECONDS = 900
 
 class TelegramError(Exception):
     """Telegram refused a call, or the network failed."""
+
+
+def _int_env(name: str, default: int = 0) -> int:
+    try:
+        return int(os.environ.get(name, "").strip() or default)
+    except ValueError:
+        return default
 
 
 class Config:
@@ -58,6 +67,10 @@ class Config:
         sync_updates: bool = False,
         port: int = 8080,
         public_url: str = "",
+        channel: str = "",
+        disclosure: str = posts.DEFAULT_DISCLOSURE,
+        owner_chat_id: int = 0,
+        dry_run: bool = False,
     ):
         self.bot_token = bot_token
         self.tag = tag
@@ -70,6 +83,10 @@ class Config:
         self.sync_updates = sync_updates
         self.port = port
         self.public_url = public_url.rstrip("/")
+        self.channel = channel
+        self.disclosure = disclosure
+        self.owner_chat_id = owner_chat_id
+        self.dry_run = dry_run
 
     @classmethod
     def from_env(cls) -> "Config":
@@ -108,6 +125,10 @@ class Config:
                 os.environ.get("PUBLIC_URL", "").strip()
                 or os.environ.get("RENDER_EXTERNAL_URL", "").strip()
             ),
+            channel=os.environ.get("CHANNEL_ID", "").strip(),
+            disclosure=os.environ.get("DISCLOSURE", "").strip() or posts.DEFAULT_DISCLOSURE,
+            owner_chat_id=_int_env("PUBLISH_OWNER_CHAT_ID"),
+            dry_run=os.environ.get("DRY_RUN", "").strip() in ("1", "true", "yes"),
         )
 
 
@@ -162,11 +183,18 @@ def api_call(method: str, params: dict) -> dict:
     return payload.get("result") or {}
 
 
-def send_message(chat_id: int, text: str) -> None:
-    api_call(
-        "sendMessage",
-        {"chat_id": chat_id, "text": text, "disable_web_page_preview": True},
-    )
+def send_message(chat_id, text: str, reply_markup=None, preview: bool = False) -> dict:
+    params = {"chat_id": chat_id, "text": text, "disable_web_page_preview": not preview}
+    if reply_markup is not None:
+        params["reply_markup"] = reply_markup
+    return api_call("sendMessage", params)
+
+
+def answer_callback(callback_id: str, text: str = "") -> None:
+    params = {"callback_query_id": callback_id}
+    if text:
+        params["text"] = text[:200]
+    api_call("answerCallbackQuery", params)
 
 
 def send_reply(chat_id: int, text: str, media=None) -> None:
@@ -254,6 +282,164 @@ def build_reply_text(results, cfg: Config) -> str:
     return "\n".join(lines)
 
 
+# ------------------------------------------------------------- channel posts
+
+
+_DRAFTS = {}
+_PENDING = {}
+_DRAFT_TTL = 7200
+
+
+def _is_owner(cfg: Config, chat_id) -> bool:
+    return bool(cfg.owner_chat_id) and chat_id == cfg.owner_chat_id
+
+
+def _purge() -> None:
+    now = time.time()
+    for store in (_DRAFTS, _PENDING):
+        for key, value in list(store.items()):
+            if now - value.get("created", 0) > _DRAFT_TTL:
+                store.pop(key, None)
+
+
+def _send_preview(chat_id, name: str, result, cfg: Config) -> None:
+    """The preview is the exact post text, with the two buttons under it."""
+    _purge()
+    draft_id = uuid.uuid4().hex[:12]
+    _DRAFTS[draft_id] = {
+        "chat_id": chat_id,
+        "name": name,
+        "url": result.url,
+        "created": time.time(),
+    }
+    text = posts.build_post(name, result.url, cfg.disclosure)
+    markup = {
+        "inline_keyboard": [
+            [
+                {"text": msg.BUTTON_PUBLISH, "callback_data": "pub:" + draft_id},
+                {"text": msg.BUTTON_EDIT, "callback_data": "edit:" + draft_id},
+            ]
+        ]
+    }
+    api_call("sendMessage", {"chat_id": chat_id, "text": text, "reply_markup": markup})
+
+
+def _start_post(chat_id, text: str, urls, cfg: Config) -> None:
+    if not cfg.tag:
+        send_message(chat_id, msg.NO_TAG)
+        return
+    result = affiliate.rewrite(
+        urls[0],
+        cfg.tag,
+        marketplace=cfg.marketplace,
+        keep_source_marketplace=cfg.keep_source_marketplace,
+    )
+    if not result.ok:
+        send_message(chat_id, build_reply_text([result], cfg))
+        return
+    name = posts.split_name_and_links(text, urls)
+    if not name:
+        _PENDING[chat_id] = {"url": urls[0], "created": time.time()}
+        send_message(chat_id, msg.ASK_NAME)
+        return
+    ok, what, match = posts.check_text(name)
+    if not ok:
+        _PENDING[chat_id] = {"url": urls[0], "created": time.time()}
+        send_message(chat_id, msg.BAD_NAME.format(what=what, match=match))
+        return
+    _PENDING.pop(chat_id, None)
+    _send_preview(chat_id, name, result, cfg)
+
+
+def _name_arrived(chat_id, text: str, cfg: Config) -> bool:
+    """A name for the link we already hold. False when there is nothing pending."""
+    _purge()
+    pending = _PENDING.get(chat_id)
+    if not pending:
+        return False
+    result = affiliate.rewrite(
+        pending["url"],
+        cfg.tag,
+        marketplace=cfg.marketplace,
+        keep_source_marketplace=cfg.keep_source_marketplace,
+    )
+    if not result.ok:
+        _PENDING.pop(chat_id, None)
+        send_message(chat_id, build_reply_text([result], cfg))
+        return True
+    ok, what, match = posts.check_text(text)
+    if not ok:
+        send_message(chat_id, msg.BAD_NAME.format(what=what, match=match))
+        return True
+    _PENDING.pop(chat_id, None)
+    _send_preview(chat_id, text, result, cfg)
+    return True
+
+
+def _publish(chat_id, preview_id, draft_id: str, draft: dict, cfg: Config) -> None:
+    text = posts.build_post(draft["name"], draft["url"], cfg.disclosure)
+    target = chat_id if cfg.dry_run else cfg.channel
+    try:
+        result = api_call("sendMessage", {"chat_id": target, "text": text})
+    except TelegramError as err:
+        log.error("publish failed: %s", err)
+        send_message(chat_id, msg.PUBLISH_FAILED.format(err=err))
+        return
+    message_id = result.get("message_id")
+    _DRAFTS.pop(draft_id, None)
+    if cfg.dry_run:
+        confirmation = msg.PUBLISHED_DRY.format(id=message_id)
+    else:
+        channel = (cfg.channel or "").lstrip("@")
+        link = "https://t.me/{}/{}".format(channel, message_id) if channel else ""
+        confirmation = msg.PUBLISHED.format(id=message_id, link=link)
+    try:
+        api_call(
+            "editMessageText",
+            {
+                "chat_id": chat_id,
+                "message_id": preview_id,
+                "text": text + "\n\n" + confirmation,
+                "reply_markup": {"inline_keyboard": []},
+            },
+        )
+    except TelegramError as err:
+        log.warning("could not update the preview after publishing: %s", err)
+        send_message(chat_id, confirmation)
+
+
+def handle_callback(callback: dict, cfg: Config = None) -> None:
+    cfg = cfg or get_config()
+    callback_id = callback.get("id", "")
+    data = callback.get("data") or ""
+    message = callback.get("message") or {}
+    chat_id = (message.get("chat") or {}).get("id")
+    preview_id = message.get("message_id")
+    user_id = (callback.get("from") or {}).get("id")
+    action, _, draft_id = data.partition(":")
+
+    if not _is_owner(cfg, user_id) or not _is_owner(cfg, chat_id):
+        answer_callback(callback_id, msg.NOT_OWNER)
+        log.warning("refused a publish callback from chat %s user %s", chat_id, user_id)
+        return
+
+    _purge()
+    draft = _DRAFTS.get(draft_id)
+    if not draft:
+        answer_callback(callback_id, msg.DRAFT_GONE)
+        return
+
+    if action == "pub":
+        answer_callback(callback_id)
+        _publish(chat_id, preview_id, draft_id, draft, cfg)
+    elif action == "edit":
+        _PENDING[chat_id] = {"url": draft["url"], "created": time.time()}
+        answer_callback(callback_id, msg.EDIT_ASK_SHORT)
+        send_message(chat_id, msg.EDIT_ASK)
+    else:
+        answer_callback(callback_id, msg.DRAFT_GONE)
+
+
 def handle_message(message: dict, cfg: Config) -> None:
     chat = message.get("chat") or {}
     chat_id = chat.get("id")
@@ -286,6 +472,14 @@ def handle_message(message: dict, cfg: Config) -> None:
         return
 
     urls = affiliate.extract_urls(text)
+
+    if _is_owner(cfg, chat_id) and cfg.channel:
+        if urls:
+            _start_post(chat_id, text, urls, cfg)
+            return
+        if text and _name_arrived(chat_id, text, cfg):
+            return
+
     if not urls:
         if media:
             remember_photo(chat_id, media)
@@ -316,6 +510,14 @@ def handle_message(message: dict, cfg: Config) -> None:
 
 def handle_update(update: dict, cfg: Config = None) -> None:
     cfg = cfg or get_config()
+    if update.get("callback_query"):
+        try:
+            handle_callback(update["callback_query"], cfg)
+        except TelegramError as err:
+            log.error("telegram error: %s", err)
+        except Exception:
+            log.exception("unhandled error while processing a callback")
+        return
     message = update.get("message") or update.get("edited_message") or {}
     if not message:
         return
@@ -345,7 +547,7 @@ def register_webhook(cfg: Config, attempts: int = 3) -> None:
             WEBHOOK_STATE["bot_username"] = me.get("username", "")
             params = {
                 "url": cfg.public_url + "/telegram",
-                "allowed_updates": ["message", "edited_message"],
+                "allowed_updates": ["message", "edited_message", "callback_query"],
                 "drop_pending_updates": True,
             }
             if cfg.webhook_secret:

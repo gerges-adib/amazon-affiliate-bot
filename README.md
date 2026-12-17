@@ -23,6 +23,34 @@ No third-party packages. Python 3.10+ standard library only.
 - The tag and marketplace come from environment variables, never from code, so
   one copy of the bot serves any Associates account.
 
+## Publishing channel posts
+
+The owner sends the bot a message with an Amazon link and the product name on
+another line. The bot answers with the exact post it would publish, with the
+product name as typed, the tagged link, and the disclosure line at the end, and
+two buttons underneath:
+
+- **انشر** publishes it to the channel and replies with the post number and link.
+- **عدّل** asks for a corrected name and shows a fresh preview.
+
+If the link arrives without a name, the bot asks for the name in one line. It
+never fetches the product page and never invents a title.
+
+The rules are in the code, in `posts.py`, not in the wording of a prompt:
+
+- the disclosure sentence is appended to every post, whatever the name says;
+- a name containing a price, a currency, a percentage, discount wording
+  ("خصم", "بدل ما", "أرخص", "عرض خاص") or urgency wording ("آخر قطعة",
+  "لفترة محدودة", "اشتري الآن") is refused with the exact offending words quoted
+  back, and no preview is built;
+- publishing is refused for any chat or user other than `PUBLISH_OWNER_CHAT_ID`,
+  checked on the button press itself;
+- a used preview cannot publish twice, and previews expire after two hours.
+
+Set `DRY_RUN=1` to make **انشر** send the post to the owner's own chat instead
+of the channel. That is how the publish path is tested without putting anything
+on the live channel.
+
 ## What it deliberately does not do
 
 - It never fetches an Amazon product page. For a short link it reads only the
@@ -64,6 +92,10 @@ python manage.py info
 | `TELEGRAM_WEBHOOK_SECRET` | none | If set, requests without this secret header are refused with 401. |
 | `ALLOWED_CHAT_IDS` | empty | Comma-separated chat ids allowed to use the bot. Empty means anyone who finds it. |
 | `MAX_LINKS` | `5` | Links handled per message. |
+| `CHANNEL_ID` | empty | Channel the bot publishes to, e.g. `@Adipo_Store`. Empty turns the post flow off. |
+| `PUBLISH_OWNER_CHAT_ID` | `0` | The only chat allowed to preview and publish. Empty means nobody can. |
+| `DISCLOSURE` | built-in Arabic line | The affiliate disclosure appended to every post. |
+| `DRY_RUN` | off | `1` sends published posts to the owner's chat instead of the channel. |
 | `PORT` | `8080` | Webhook port. |
 | `LOG_LEVEL` | `INFO` | Log verbosity. |
 
@@ -97,10 +129,14 @@ It never returns the token or the secret.
 python selftest.py
 ```
 
-The suite runs the link rules and then drives the real webhook server against a
-fake Telegram API, asserting exactly what would be sent: welcome, tagged link,
-photo plus caption, cached photo, rejections, wrong secret, Telegram errors,
-missing tag, and the long-caption split. It needs no token and no Amazon access.
+107 assertions. The suite runs the link rules and then drives the real webhook
+server against a fake Telegram API, asserting exactly what would be sent:
+welcome, tagged link, photo plus caption, cached photo, rejections, wrong
+secret, Telegram errors, missing tag, the long-caption split, and the whole post
+flow — preview text identical to the published text, both buttons, a stranger's
+button press refused, a used preview refusing to publish twice, price and
+urgency names refused, edit-then-republish, and dry run never touching the
+channel. It needs no token and no Amazon access.
 
 ## Amazon Associates checklist
 
@@ -132,6 +168,7 @@ affiliate.py    link parsing, ASIN extraction, canonical link building
 messages.py     every user-facing string (Arabic), easy to edit or translate
 manage.py       set-webhook / delete-webhook / info
 selftest.py     offline test suite (no token, no network)
+posts.py        post text, disclosure, and the price/urgency guard rails
 smoke.py        starts the real server and the real polling loop against a fake API
 render.yaml     Render blueprint
 Procfile        start command for Heroku-style hosts

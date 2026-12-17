@@ -44,7 +44,7 @@ def main(argv=None) -> int:
             base = args.url.rstrip("/")
             params = {
                 "url": base + "/telegram",
-                "allowed_updates": ["message", "edited_message"],
+                "allowed_updates": ["message", "edited_message", "callback_query"],
                 "drop_pending_updates": True,
             }
             if cfg.webhook_secret:

@@ -19,3 +19,9 @@ services:
         generateValue: true
       - key: MAX_LINKS
         value: 5
+      - key: CHANNEL_ID
+        sync: false
+      - key: PUBLISH_OWNER_CHAT_ID
+        sync: false
+      - key: ALLOWED_CHAT_IDS
+        sync: false

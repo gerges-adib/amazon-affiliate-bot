@@ -21,6 +21,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import affiliate
 import app
 import messages as msg
+import posts
 
 TAG = "gerges-21"
 MARKET = "amazon.eg"
@@ -249,6 +250,24 @@ def photo_update(caption, chat_id=555, message_id=2, file_id="PHOTO123"):
     return {"update_id": message_id, "message": message}
 
 
+def callback_update(data, chat_id, user_id, message_id):
+    return {
+        "update_id": message_id + 100000,
+        "callback_query": {
+            "id": "cb-" + str(message_id),
+            "from": {"id": user_id, "is_bot": False, "first_name": "Owner"},
+            "message": {
+                "message_id": message_id,
+                "chat": {"id": chat_id, "type": "private"},
+                "date": int(time.time()),
+                "text": "preview",
+            },
+            "chat_instance": "1",
+            "data": data,
+        },
+    }
+
+
 def test_end_to_end():
     print("\n[2] webhook end to end, against a fake Telegram API")
     fake = FakeTelegram()
@@ -456,12 +475,183 @@ def test_end_to_end():
     check("/tag shows the tag", "gerges-21" in calls[0]["params"].get("text", ""), str(calls[:1]))
     check("/id shows the chat id", "555" in calls[1]["params"].get("text", ""), str(calls[1:2]))
 
+    test_post_flow(fake, port)
+
     server.shutdown()
     fake.stop()
 
 
+def test_post_flow(fake, port):
+    print("\n[3] channel post flow")
+    cfg = app.get_config()
+    owner = 556
+    cfg.owner_chat_id = owner
+    cfg.channel = "@Adipo_Store"
+    cfg.disclosure = posts.DEFAULT_DISCLOSURE
+    cfg.dry_run = False
+
+    link = "https://www.amazon.eg/Some-Title/dp/B08N5WRWNW/ref=x?qid=1&th=1"
+    name = "سماعات سوني بلوتوث WH-1000XM4"
+    tagged = "https://www.amazon.eg/dp/B08N5WRWNW?tag=gerges-21"
+
+    fake.reset()
+    post_update(port, text_update(name + "\n" + link, chat_id=owner, message_id=201))
+    calls = fake.snapshot()
+    check("preview is one message", len(calls) == 1 and calls[0]["method"] == "sendMessage", str(calls))
+    preview = calls[0]["params"] if calls else {}
+    body = preview.get("text", "")
+    check("preview keeps the name exactly", name in body, body)
+    check("preview carries the tagged link", tagged in body, body)
+    check("preview carries the disclosure", posts.DEFAULT_DISCLOSURE in body, body)
+    check("preview has no price talk", "جنيه" not in body and "%" not in body, body)
+    markup = preview.get("reply_markup", {}).get("inline_keyboard", [[]])[0]
+    check("two buttons under the preview", len(markup) == 2, str(markup))
+    check("buttons are publish and edit", [b["text"] for b in markup] == ["انشر", "عدّل"], str(markup))
+    draft_id = markup[0]["callback_data"].split(":", 1)[1] if markup else ""
+
+    fake.reset()
+    post_update(port, callback_update("pub:" + draft_id, owner, owner, 201))
+    calls = fake.snapshot()
+    methods = [c["method"] for c in calls]
+    channel_calls = [c for c in calls if c["params"].get("chat_id") == "@Adipo_Store"]
+    check("publish answers the callback", "answerCallbackQuery" in methods, str(methods))
+    check("publish posts to the channel", len(channel_calls) == 1, str(methods))
+    if channel_calls:
+        published = channel_calls[0]["params"]["text"]
+        check("published text equals the preview", published == body, published)
+        check("published text has the disclosure", posts.DEFAULT_DISCLOSURE in published, published)
+        ok, what, match = posts.check_text(
+            published.replace(posts.DEFAULT_DISCLOSURE, "").replace(tagged, "")
+        )
+        check("published text has nothing forbidden", ok, "{} {}".format(what, match))
+    edits = [c for c in calls if c["method"] == "editMessageText"]
+    check("preview is marked as published", len(edits) == 1, str(methods))
+    if edits:
+        text = edits[0]["params"]["text"]
+        check("confirmation carries the post id", "رقم البوست" in text, text)
+        check("confirmation carries the post link", "t.me/Adipo_Store/" in text, text)
+        check(
+            "buttons are removed after publishing",
+            edits[0]["params"]["reply_markup"] == {"inline_keyboard": []},
+            str(edits[0]["params"]),
+        )
+
+    fake.reset()
+    post_update(port, callback_update("pub:" + draft_id, owner, owner, 201))
+    calls = fake.snapshot()
+    check(
+        "used draft cannot publish twice",
+        not any(c["params"].get("chat_id") == "@Adipo_Store" for c in calls),
+        str([c["method"] for c in calls]),
+    )
+
+    fake.reset()
+    post_update(port, text_update(link, chat_id=owner, message_id=202))
+    body = fake.snapshot()[0]["params"]["text"]
+    check("missing name is asked for", body == msg.ASK_NAME, body)
+    check("nothing was invented", "WH-" not in body and "سوني" not in body, body)
+    fake.reset()
+    post_update(port, text_update("لابتوب لينوفو ThinkPad E14", chat_id=owner, message_id=203))
+    calls = fake.snapshot()
+    check("name after the question gives a preview", len(calls) == 1 and calls[0]["method"] == "sendMessage", str(calls))
+    body2 = calls[0]["params"]["text"] if calls else ""
+    check("preview uses the name he sent", "لابتوب لينوفو ThinkPad E14" in body2, body2)
+    check("preview reuses the pending link", tagged in body2, body2)
+
+    for bad_name, label in [
+        ("سماعة سوني 4500 جنيه", "price"),
+        ("خصم 30% على اللابتوب", "percent"),
+        ("لابتوب بدل ما كان غالي", "discount"),
+        ("آخر قطعة متاحة", "urgency"),
+    ]:
+        fake.reset()
+        post_update(port, text_update(bad_name + "\n" + link, chat_id=owner, message_id=210))
+        calls = fake.snapshot()
+        body3 = calls[0]["params"]["text"] if calls else ""
+        check(
+            "refuses a " + label + " in the name",
+            len(calls) == 1 and "الاسم فيه" in body3 and "reply_markup" not in (calls[0]["params"] if calls else {}),
+            body3,
+        )
+
+    fake.reset()
+    post_update(port, text_update(name + "\n" + link, chat_id=owner, message_id=220))
+    markup = fake.snapshot()[0]["params"]["reply_markup"]["inline_keyboard"][0]
+    edit_id = markup[1]["callback_data"].split(":", 1)[1]
+    fake.reset()
+    post_update(port, callback_update("edit:" + edit_id, owner, owner, 220))
+    calls = fake.snapshot()
+    check(
+        "edit asks for the corrected name",
+        any(c["params"].get("text") == msg.EDIT_ASK for c in calls),
+        str([c["method"] for c in calls]),
+    )
+    fake.reset()
+    post_update(port, text_update("سماعات سوني WH-1000XM4 أصلية", chat_id=owner, message_id=221))
+    calls = fake.snapshot()
+    body4 = calls[0]["params"]["text"] if calls else ""
+    check("corrected name produces a new preview", "أصلية" in body4 and tagged in body4, body4)
+    check("new preview keeps the buttons", "reply_markup" in (calls[0]["params"] if calls else {}), str(calls))
+
+    fake.reset()
+    post_update(port, text_update(name + "\n" + link, chat_id=owner, message_id=230))
+    markup = fake.snapshot()[0]["params"]["reply_markup"]["inline_keyboard"][0]
+    draft_id2 = markup[0]["callback_data"].split(":", 1)[1]
+    fake.reset()
+    post_update(port, callback_update("pub:" + draft_id2, 999, 999, 230))
+    calls = fake.snapshot()
+    check(
+        "a stranger cannot publish",
+        not any(c["params"].get("chat_id") == "@Adipo_Store" for c in calls),
+        str([c["method"] for c in calls]),
+    )
+    answers = [c for c in calls if c["method"] == "answerCallbackQuery"]
+    check("the stranger is told why", bool(answers) and answers[0]["params"].get("text") == msg.NOT_OWNER, str(answers))
+
+    fake.reset()
+    post_update(port, callback_update("pub:doesnotexist", owner, owner, 240))
+    calls = fake.snapshot()
+    answers = [c for c in calls if c["method"] == "answerCallbackQuery"]
+    check("stale draft is reported", bool(answers) and answers[0]["params"].get("text") == msg.DRAFT_GONE, str(answers))
+    check(
+        "stale draft posts nothing",
+        not any(c["params"].get("chat_id") == "@Adipo_Store" for c in calls),
+        str([c["method"] for c in calls]),
+    )
+
+    fake.reset()
+    cfg.dry_run = True
+    post_update(port, text_update(name + "\n" + link, chat_id=owner, message_id=250))
+    markup = fake.snapshot()[0]["params"]["reply_markup"]["inline_keyboard"][0]
+    draft_id3 = markup[0]["callback_data"].split(":", 1)[1]
+    fake.reset()
+    post_update(port, callback_update("pub:" + draft_id3, owner, owner, 250))
+    calls = fake.snapshot()
+    check(
+        "dry run never touches the channel",
+        not any(c["params"].get("chat_id") == "@Adipo_Store" for c in calls),
+        str([c["method"] for c in calls]),
+    )
+    dry_sent = [c for c in calls if c["method"] == "sendMessage"]
+    check("dry run still sends the post somewhere", bool(dry_sent), str([c["method"] for c in calls]))
+    cfg.dry_run = False
+
+    fake.reset()
+    post_update(port, text_update(link, chat_id=777, message_id=260))
+    calls = fake.snapshot()
+    params = calls[0]["params"] if calls else {}
+    check(
+        "non-owner gets the plain link",
+        tagged in params.get("text", "") and "reply_markup" not in params,
+        str(params),
+    )
+
+    cfg.owner_chat_id = 0
+    cfg.channel = ""
+
+
 def test_no_token():
-    print("\n[3] runs with no token at all")
+    print("\n[4] runs with no token at all")
     app.set_config(app.Config(bot_token="", tag="", marketplace="amazon.eg"))
     status = app.status_payload(app.get_config())
     check("status works without a token", status["status"] == "ok", str(status))
