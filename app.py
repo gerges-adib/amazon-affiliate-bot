@@ -322,6 +322,7 @@ def _send_preview(chat_id, name: str, result, cfg: Config) -> None:
         ]
     }
     api_call("sendMessage", {"chat_id": chat_id, "text": text, "reply_markup": markup})
+    log.info("preview %s created for chat %s (asin %s)", draft_id, chat_id, result.asin)
 
 
 def _start_post(chat_id, text: str, urls, cfg: Config) -> None:
@@ -379,6 +380,7 @@ def _name_arrived(chat_id, text: str, cfg: Config) -> bool:
 def _publish(chat_id, preview_id, draft_id: str, draft: dict, cfg: Config) -> None:
     text = posts.build_post(draft["name"], draft["url"], cfg.disclosure)
     target = chat_id if cfg.dry_run else cfg.channel
+    log.info("publishing draft %s to %s (dry_run=%s)", draft_id, target, cfg.dry_run)
     try:
         result = api_call("sendMessage", {"chat_id": target, "text": text})
     except TelegramError as err:
@@ -386,6 +388,7 @@ def _publish(chat_id, preview_id, draft_id: str, draft: dict, cfg: Config) -> No
         send_message(chat_id, msg.PUBLISH_FAILED.format(err=err))
         return
     message_id = result.get("message_id")
+    log.info("published draft %s to %s as message %s", draft_id, target, message_id)
     _DRAFTS.pop(draft_id, None)
     if cfg.dry_run:
         confirmation = msg.PUBLISHED_DRY.format(id=message_id)
